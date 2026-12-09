@@ -113,8 +113,36 @@ if not OPENAI_API_KEY:
 client = AsyncOpenAI(api_key=OPENAI_API_KEY)
 
 # Model configuration can be overridden in Render environment variables
-VISION_MODEL = os.getenv("OPENAI_VISION_MODEL", "gpt-5.6-terra")
-COMPARE_MODEL = os.getenv("OPENAI_COMPARE_MODEL", "gpt-5.6-luna")
+VISION_MODEL = os.getenv("OPENAI_VISION_MODEL", "gpt-6-luna")
+COMPARE_MODEL = os.getenv("OPENAI_COMPARE_MODEL", "gpt-6-luna")
+
+# Explicit settings prevent Luna's default medium reasoning from adding latency.
+VISION_REASONING_EFFORT = "low"
+COMPARE_REASONING_EFFORT = "low"
+PROFILE_REASONING_EFFORT = "none"  # Narrates statistics already calculated below.
+# Output budgets include reasoning tokens; these are ceilings, not target lengths.
+VISION_MAX_OUTPUT_TOKENS = 8192
+COMPARE_MAX_OUTPUT_TOKENS = 2048
+PROFILE_MAX_OUTPUT_TOKENS = 256
+
+
+def _completed_output_text(response) -> str:
+    """Reject incomplete/refused/empty results before parsing or showing them."""
+    if response.status != "completed":
+        logging.warning(
+            "OpenAI response not completed: status=%s details=%s",
+            response.status, getattr(response, "incomplete_details", None),
+        )
+        raise HTTPException(status_code=502, detail="AI analysis did not complete. Please retry.")
+    for item in response.output:
+        for part in getattr(item, "content", []) or []:
+            if getattr(part, "type", None) == "refusal":
+                raise HTTPException(status_code=502, detail="AI analysis could not be completed for this input.")
+    content = response.output_text
+    if not content or not content.strip():
+        raise HTTPException(status_code=502, detail="AI analysis returned no text. Please retry.")
+    return content
+
 
 class ComparisonRequest(BaseModel):
     current_report: dict
@@ -199,6 +227,8 @@ async def upload_target(
         result = await detect_bullet_holes_with_openai(target_path, shooter_name = f"{first_name} {last_name}", shooter_handedness = handedness, shooter_dominant_eye = dominant_eye, shooter_training_goals = training_goals, shooter_distance = f"{distance} yards", shooter_firearm_make = firearm_make, shooter_firearm_model = firearm_model, shooter_caliber = firearm_caliber, shooter_target_type = target_type, shooter_range_location = location)
         #result = await detect_bullet_holes_with_openai(target_path, shooter_name = f"{first_name} {last_name}", shooter_handedness = handedness, shooter_dominant_eye = dominant_eye, shooter_training_goals = training_goals, shooter_firearm_make = firearm_make, shooter_firearm_model = firearm_model, shooter_caliber = firearm_caliber, shooter_target_type = target_type, shooter_range_location = location)
         return result
+    except HTTPException:
+        raise
     except Exception as e:
         logging.exception("Error occurred while processing the image")
         raise HTTPException(status_code=500, detail="An error occurred while processing the image.")
@@ -206,6 +236,10 @@ async def upload_target(
 #with inputs
 async def detect_bullet_holes_with_openai(image_path: str, shooter_name: str, shooter_handedness: str, shooter_dominant_eye: str, shooter_training_goals: str, shooter_distance: str, shooter_firearm_make: str, shooter_firearm_model: str, shooter_caliber: str, shooter_target_type: str, shooter_range_location: str) -> ScoreResult:
 #async def detect_bullet_holes_with_openai(image_path: str, shooter_name: str, shooter_handedness: str, shooter_dominant_eye: str, shooter_training_goals: str, shooter_firearm_make: str, shooter_firearm_model: str, shooter_caliber: str, shooter_target_type: str, shooter_range_location: str) -> ScoreResult:    
+    # Keep error logging valid even if the API request fails before returning.
+    response = None
+    content = ""
+    errorResult = ""
     try:
         with open(image_path, "rb") as img_file:
             b64_img = base64.b64encode(img_file.read()).decode("utf-8")
@@ -718,7 +752,8 @@ STRICT OUTPUT RULES:
 
         response = await client.responses.create(
             model=VISION_MODEL,
-            reasoning={"effort": "medium"},
+            reasoning={"effort": VISION_REASONING_EFFORT},
+            max_output_tokens=VISION_MAX_OUTPUT_TOKENS,
             input=[
                 {
                     "role": "user",
@@ -744,7 +779,7 @@ STRICT OUTPUT RULES:
 
         try:
             errorResult = prompt
-            content = response.output_text
+            content = _completed_output_text(response)
             logging.info(f"OpenAI Response: {content}") 
             data = json.loads(content)
 
@@ -806,6 +841,8 @@ STRICT OUTPUT RULES:
             logging.error(f"Raw result: {errorResult}")
             raise HTTPException(status_code=500, detail="Data type mismatch in OpenAI response MAPV281_3.")
 
+    except HTTPException:
+        raise
     except ValidationError as ve:
         logging.error(f"Pydantic validation error Scott Mosher: {ve}")
         logging.error(repr(ve.errors()[0]['type']))
@@ -827,7 +864,7 @@ STRICT OUTPUT RULES:
 @app.post("/compare")
 async def compare_reports(payload: ComparisonRequest):
     """
-    Lightweight comparison using OpenAI (GPT-5 mini).
+    Lightweight comparison using GPT-6 Luna with low reasoning.
     Trims heavy fields and caps output tokens to avoid rate-limit / TPM overages.
     """
     try:
@@ -902,14 +939,14 @@ async def compare_reports(payload: ComparisonRequest):
 
         response = await client.responses.create(
             model=COMPARE_MODEL,
-            reasoning={"effort": "low"},
+            reasoning={"effort": COMPARE_REASONING_EFFORT},
             instructions=system_prompt,
             input=user_prompt,
-            max_output_tokens=600,
+            max_output_tokens=COMPARE_MAX_OUTPUT_TOKENS,
             text={"format": {"type": "json_object"}},
         )
 
-        content = response.output_text
+        content = _completed_output_text(response)
         try:
             return json.loads(content)
         except Exception:
@@ -1524,12 +1561,11 @@ async def build_performance_profile(payload: PerformanceProfileRequest):
                 )
                 ai_response = await client.responses.create(
                     model=PROFILE_MODEL,
-                    reasoning={"effort": "low"},
+                    reasoning={"effort": PROFILE_REASONING_EFFORT},
                     input=profile_prompt,
-                    max_output_tokens=180,
+                    max_output_tokens=PROFILE_MAX_OUTPUT_TOKENS,
                 )
-                if ai_response.output_text:
-                    ai_insight = ai_response.output_text.strip()
+                ai_insight = _completed_output_text(ai_response).strip()
             except Exception as ai_err:
                 logging.warning(f"Performance profile AI insight failed; using fallback: {ai_err}")
 
